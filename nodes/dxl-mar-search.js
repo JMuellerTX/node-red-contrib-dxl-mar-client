@@ -104,26 +104,39 @@ function sendError (node, msg, errorMessage) {
  *   results from a MAR search.
  * @private
  */
-function getResults (node, nodeConfig, msg, resultsContext) {
-  if (!msg.hasOwnProperty('offset')) {
+function getResults (node, nodeConfig, msg, resultsContext, isClosed) {
+  if (!Object.prototype.hasOwnProperty.call(msg, 'offset')) {
     msg.offset = 0
   }
   if (msg.offset >= resultsContext.resultCount) {
     msg.hasMoreItems = false
+    clearSearchResultProperties(msg)
+    node.send(msg)
   } else {
     resultsContext.getResults(
       function (resultError, searchResult) {
-        if (searchResult) {
+        if (isClosed()) {
+          return
+        }
+        if (searchResult && Array.isArray(searchResult.items)) {
+          try {
+            msg.payload = nodeRedDxl.MessageUtils.objectToReturnType(
+              searchResult.items, node._returnType)
+          } catch (e) {
+            sendError(node, msg, 'Error converting search results to ' +
+              node._returnType + ': ' + e.message)
+            return
+          }
           msg.offset += searchResult.items.length
-          msg.payload = nodeRedDxl.MessageUtils.objectToReturnType(
-            searchResult.items, node._returnType)
-          msg.hasMoreItems = msg.offset < resultsContext.resultCount
+          msg.hasMoreItems = searchResult.items.length > 0 &&
+            msg.offset < resultsContext.resultCount
           if (!msg.hasMoreItems) {
             clearSearchResultProperties(msg)
           }
           node.send(msg)
         } else {
-          sendError(node, msg, resultError.message)
+          sendError(node, msg, (resultError ? (resultError.message || String(resultError))
+            : 'Unable to retrieve search results'))
         }
       },
       {
@@ -219,59 +232,92 @@ module.exports = function (RED) {
     if (error) {
       this.error(error)
     } else {
-      this._client.registerUserNode(this)
+      var closed = false
+      var isClosed = function () { return closed }
       var marClient = new MarClient(this._client.dxlClient)
       var pollInterval = NodeUtils.valueToNumber(nodeConfig.pollInterval)
       if (!isNaN(pollInterval)) {
-        marClient.pollInterval = pollInterval
+        try {
+          marClient.pollInterval = pollInterval
+        } catch (err) {
+          this.error(err.message)
+          return
+        }
       }
+      this._client.registerUserNode(this)
       this.on('input', function (msg) {
         var projections = NodeUtils.defaultIfEmpty(node._projections,
           NodeUtils.extractProperty(msg, 'projections'))
         var conditions = NodeUtils.extractProperty(msg, 'conditions')
+        if (!node._client.connected) {
+          sendError(node, msg, 'Unable to send search request, not connected')
+          return
+        }
         // If the `searchNodeId` property on the incoming message matches
         // this node's id, this node is receiving a message for a search
         // that it previously performed. This happens when the node is
         // re-entered to retrieve the second or later set of results from
         // a previously initiated search.
         if (msg.searchNodeId === node.id) {
+          if (typeof msg.searchId !== 'string' || !msg.searchId) {
+            sendError(node, msg, 'searchId property was not specified')
+            return
+          }
           // Continuation of a previous search. Get the next page of results
           // and send them along to the output nodes.
           var resultsContext = new ResultsContext(marClient,
             msg.searchId, msg.resultCount, msg.errorCount,
             msg.hostCount, msg.subscribedHostCount)
-          getResults(node, nodeConfig, msg, resultsContext)
+          try {
+            getResults(node, nodeConfig, msg, resultsContext, isClosed)
+          } catch (err) {
+            sendError(node, msg, err.message || String(err))
+          }
         } else if (projections) {
           // Start a new search since a previous one had not been initiated
           // from this node.
           msg.offset = 0
           msg.hasMoreItems = false
-          marClient.search(projections, conditions,
-            function (searchError, resultsContext) {
-              if (resultsContext) {
-                msg.searchId = resultsContext.searchId
-                msg.resultCount = resultsContext.resultCount
-                msg.errorCount = resultsContext.errorCount
-                msg.hostCount = resultsContext.hostCount
-                msg.subscribedHostCount = resultsContext.subscribedHostCount
-                msg.searchNodeId = node.id
-                if (resultsContext.hasResults) {
-                  getResults(node, nodeConfig, msg, resultsContext)
-                } else {
-                  msg.payload = []
-                  clearSearchResultProperties(msg)
-                  node.send(msg)
+          try {
+            marClient.search(projections, conditions,
+              function (searchError, resultsContext) {
+                if (closed) {
+                  return
                 }
-              } else {
-                sendError(node, msg, searchError.message)
+                if (resultsContext) {
+                  msg.searchId = resultsContext.searchId
+                  msg.resultCount = resultsContext.resultCount
+                  msg.errorCount = resultsContext.errorCount
+                  msg.hostCount = resultsContext.hostCount
+                  msg.subscribedHostCount = resultsContext.subscribedHostCount
+                  msg.searchNodeId = node.id
+                  if (resultsContext.hasResults) {
+                    try {
+                      getResults(node, nodeConfig, msg, resultsContext,
+                        isClosed)
+                    } catch (err) {
+                      sendError(node, msg, err.message || String(err))
+                    }
+                  } else {
+                    msg.payload = []
+                    clearSearchResultProperties(msg)
+                    node.send(msg)
+                  }
+                } else {
+                  sendError(node, msg, (searchError ? (searchError.message || String(searchError))
+                    : 'Unknown search error'))
+                }
               }
-            }
-          )
+            )
+          } catch (err) {
+            sendError(node, msg, err.message || String(err))
+          }
         } else {
           sendError(node, msg, 'projections property was not specified')
         }
       })
       this.on('close', function (done) {
+        closed = true
         node._client.unregisterUserNode(node, done)
       })
       if (this._client.connected) {
